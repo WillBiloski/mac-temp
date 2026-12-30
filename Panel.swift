@@ -5,13 +5,18 @@ import SwiftUI
 final class Model: ObservableObject {
     @Published var latest: Sample?
     @Published var busyApps: [BusyApp] = []
+    /// The ones among them that can be quit, by name.
+    @Published var running: [String: NSRunningApplication] = [:]
     @Published var span = Span.hour
     @Published var fahrenheit = false
     @Published var opensAtLogin = false
+    @Published var alertsBlocked = false
     let history: History
 
     var onToggleLogin: () -> Void = {}
     var onShowFile: () -> Void = {}
+    var onQuitApp: (NSRunningApplication) -> Void = { _ in }
+    var onAllowAlerts: () -> Void = {}
     var onQuit: () -> Void = {}
 
     init(history: History) { self.history = history }
@@ -23,10 +28,13 @@ final class Model: ObservableObject {
 struct Panel: View {
     @ObservedObject var model: Model
     @State private var hovered: Date?
+    /// The app whose Quit button was pressed, until that's confirmed.
+    @State private var quitting: String?
     @Environment(\.colorScheme) private var scheme
 
     private var chipColor: Color { scheme == .dark ? Color(hex: 0x338CED) : Color(hex: 0x257DE0) }
     private var batteryColor: Color { scheme == .dark ? Color(hex: 0xE76624) : Color(hex: 0xF47230) }
+    private var chargingColor: Color { scheme == .dark ? Color(hex: 0x00A888) : Color(hex: 0x00B894) }
     private let overheatColor = Color(hex: 0xDC3C3D)
 
     var body: some View {
@@ -65,8 +73,8 @@ struct Panel: View {
     /// The two numbers double as the chart's legend.
     private func header(_ latest: Sample) -> some View {
         HStack(alignment: .top, spacing: 28) {
-            reading("Chip", latest.chip, chipColor)
-                .help("The hottest spot on the chip. Apps that show an average read lower.")
+            reading("Chip", model.history.steadyChip ?? latest.chip, chipColor)
+                .help("The hottest spot on the chip, averaged over the last 30 seconds. The chart shows the peaks.")
             if let battery = latest.battery { reading("Battery", battery, batteryColor) }
             Spacer()
             settings
@@ -112,10 +120,17 @@ struct Panel: View {
         let lonely = Dictionary(grouping: points, by: \.run).values.filter { $0.count == 1 }.map { $0[0] }
 
         return Chart {
-            ForEach(points.filter(\.pressure.isOverheating), id: \.slot) { point in
-                RectangleMark(xStart: .value("Start", max(point.slot, now - model.span.length)),
-                              xEnd: .value("End", min(point.slot + model.span.slot, now)))
+            ForEach(stretches(points, until: now, where: \.pressure.isOverheating), id: \.lowerBound) { stretch in
+                RectangleMark(xStart: .value("Start", stretch.lowerBound), xEnd: .value("End", stretch.upperBound))
                     .foregroundStyle(overheatColor.opacity(0.22))
+                    .accessibilityHidden(true)
+            }
+            // A strip along the bottom.
+            ForEach(stretches(points, until: now, where: \.isCharging), id: \.lowerBound) { stretch in
+                RectangleMark(xStart: .value("Start", stretch.lowerBound), xEnd: .value("End", stretch.upperBound),
+                              yStart: .value("Bottom", model.convert(low)),
+                              yEnd: .value("Top", model.convert(low + (high - low) * 0.025)))
+                    .foregroundStyle(chargingColor)
                     .accessibilityHidden(true)
             }
             ForEach(points, id: \.slot) { point in
@@ -140,7 +155,9 @@ struct Panel: View {
             let ticks = ticks(until: now)
             AxisMarks(values: ticks) { _ in AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5)) }
             // The name of a day goes in the middle of it, between two midnights.
-            AxisMarks(preset: .aligned, values: model.span == .week ? ticks.map { $0 + 12 * 3600 }.filter { $0 < now } : ticks) { value in
+            let labels = model.span == .week ? ticks.map { $0 + 12 * 3600 }.filter { $0 < now } : ticks
+            // Too close to the left edge, a label would be cut off.
+            AxisMarks(preset: .aligned, values: labels.filter { $0 > now - model.span.length * 0.95 }) { value in
                 AxisValueLabel(anchor: .top, collisionResolution: .disabled) {
                     if let time = value.as(Date.self) { Text(time, format: tickFormat) }
                 }
@@ -172,6 +189,18 @@ struct Panel: View {
         .accessibilityLabel("Chip and battery temperature, last \(model.span.rawValue.lowercased())")
     }
 
+    /// Where on the chart something was the case, with neighboring slots joined together.
+    private func stretches(_ points: [Point], until now: Date, where matches: (Point) -> Bool) -> [ClosedRange<Date>] {
+        points.filter(matches).reduce(into: []) { stretches, point in
+            let start = max(point.slot, now - model.span.length), end = max(start, min(point.slot + model.span.slot, now))
+            if let last = stretches.last, last.upperBound >= start {
+                stretches[stretches.count - 1] = last.lowerBound...end
+            } else {
+                stretches.append(start...end)
+            }
+        }
+    }
+
     private func line(_ name: String, _ point: Point, _ celsius: Double, _ color: Color) -> some ChartContent {
         LineMark(x: .value("Time", point.hottest.time), y: .value("Temperature", model.convert(celsius)),
                  series: .value("Part", "\(name) \(point.run)"))
@@ -191,7 +220,8 @@ struct Panel: View {
     }
 
     private func tooltip(_ point: Point) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+        let notes = (point.pressure.isOverheating ? ["Overheating"] : []) + (point.isCharging ? ["Charging"] : [])
+        return VStack(alignment: .leading, spacing: 2) {
             Text(clock(point.hottest.time)).foregroundStyle(.secondary)
             HStack(spacing: 5) {
                 Capsule().fill(chipColor).frame(width: 10, height: 2)
@@ -201,7 +231,11 @@ struct Panel: View {
                     Text(model.degrees(battery)).fontWeight(.semibold)
                 }
             }
-            if point.pressure.isOverheating { Text("Overheating") }
+            if !notes.isEmpty { Text(notes.joined(separator: ", ")) }
+            if let app = point.busiest {
+                Text("Busiest app").foregroundStyle(.secondary).padding(.top, 2)
+                Text(app.count > 24 ? app.prefix(23) + "…" : app)
+            }
         }
         .font(.caption)
         .padding(.horizontal, 8)
@@ -241,17 +275,15 @@ struct Panel: View {
     // MARK: Below the chart
 
     private func summary(_ points: [Point], until now: Date) -> some View {
-        let overheated = model.history.overheated(in: model.span, until: now)
+        let overheated = model.history.time(in: model.span, until: now) { $0.pressure.isOverheating }
+        let charged = model.history.time(in: model.span, until: now, where: \.isCharging)
         return VStack(alignment: .leading, spacing: 4) {
             if let hottest = points.max(by: { $0.hottest.chip < $1.hottest.chip })?.hottest {
                 row("Hottest", "\(model.degrees(hottest.chip)) \(model.span == .week ? "on" : "at") \(clock(hottest.time))")
             }
-            HStack(spacing: 6) {
-                if overheated > 0 {
-                    RoundedRectangle(cornerRadius: 2).fill(overheatColor.opacity(0.45)).frame(width: 12, height: 12)
-                }
-                row("Overheated", overheated == 0 ? "None recorded" : "For \(duration(overheated))")
-            }
+            row("Overheated", overheated == 0 ? "None recorded" : "For \(duration(overheated))",
+                key: overheated > 0 ? overheatColor.opacity(0.45) : nil)
+            if charged > 0 { row("Charging", "For \(duration(charged))", key: chargingColor) }
         }
     }
 
@@ -263,13 +295,45 @@ struct Panel: View {
     private var busiest: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text("Using the most CPU now").fontWeight(.semibold)
-            ForEach(model.busyApps, id: \.name) { row($0.name, "\(Int($0.percent.rounded()))%") }
+            ForEach(model.busyApps, id: \.name) { busyRow($0).frame(height: 22) }
         }
-        .help("Same scale as Activity Monitor: 100% is one CPU core kept fully busy.")
     }
 
-    private func row(_ name: String, _ value: String) -> some View {
-        HStack {
+    private func busyRow(_ app: BusyApp) -> some View {
+        HStack(spacing: 8) {
+            if let running = model.running[app.name], quitting == app.name {
+                Text("Quit \(app.name)?").lineLimit(1)
+                Spacer()
+                Group {
+                    Button("Cancel") { quitting = nil }
+                    Button("Quit") {
+                        quitting = nil
+                        model.onQuitApp(running)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(overheatColor)
+                }
+                .controlSize(.small)
+            } else {
+                Text(app.name).foregroundStyle(.secondary).lineLimit(1)
+                Spacer()
+                if model.running[app.name] != nil {
+                    Button("Quit") { quitting = app.name }
+                        .controlSize(.small)
+                        .accessibilityLabel("Quit \(app.name)")
+                }
+                Text("\(Int(app.percent.rounded()))%")
+                    .monospacedDigit()
+                    .frame(minWidth: 38, alignment: .trailing)
+                    .help("Same scale as Activity Monitor: 100% is one CPU core kept fully busy.")
+            }
+        }
+    }
+
+    /// With a key if it says what a color on the chart means.
+    private func row(_ name: String, _ value: String, key: Color? = nil) -> some View {
+        HStack(spacing: 6) {
+            if let key { RoundedRectangle(cornerRadius: 2).fill(key).frame(width: 12, height: 12) }
             Text(name).foregroundStyle(.secondary).lineLimit(1)
             Spacer()
             Text(value).monospacedDigit()
@@ -285,6 +349,7 @@ struct Panel: View {
             }
             .pickerStyle(.inline)
             Toggle("Open at Login", isOn: Binding(get: { model.opensAtLogin }, set: { _ in model.onToggleLogin() }))
+            if model.alertsBlocked { Button("Allow Overheating Alerts…", action: model.onAllowAlerts) }
             Button("Show History File", action: model.onShowFile)
             Divider()
             Button("Quit Mac Temp", action: model.onQuit).keyboardShortcut("q")

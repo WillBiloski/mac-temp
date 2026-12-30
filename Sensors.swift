@@ -1,5 +1,6 @@
 import Foundation
 import IOKit
+import IOKit.ps
 import notify
 
 /// Reads temperatures from the SMC, the controller that manages the Mac's power and heat. Needs no admin rights.
@@ -58,6 +59,16 @@ final class Sensors {
         var level: UInt64 = 0
         guard notify_get_state(pressureToken, &level) == NOTIFY_STATUS_OK else { return .normal }
         return Pressure(rawValue: Int(min(level, 3))) ?? .normal
+    }
+
+    /// Whether the battery is charging, which warms it. Being plugged in with a full battery doesn't count.
+    func isCharging() -> Bool {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return false }
+        return sources.contains {
+            let source = IOPSGetPowerSourceDescription(info, $0)?.takeUnretainedValue() as? [String: Any]
+            return source?[kIOPSIsChargingKey] as? Bool ?? false
+        }
     }
 
     // MARK: SMC

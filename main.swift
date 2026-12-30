@@ -7,6 +7,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private static let unitKey = "fahrenheit"
 
     private let sensors = Sensors()
+    private let queue = DispatchQueue(label: "readings", qos: .userInitiated)
+    private let alerts = Alerts()
     private let model = Model(
         history: History(file: URL.applicationSupportDirectory.appending(path: "MacTemp/history.csv")))
     private let popover = NSPopover()
@@ -32,7 +34,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             popover.performClose(nil)
             NSWorkspace.shared.activateFileViewerSelecting([model.history.file])
         }
+        model.onQuitApp = { [weak self] app in
+            // Asks nicely, so the app can still offer to save something.
+            if !app.terminate() { NSSound.beep() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.takeReading() }
+        }
+        model.onAllowAlerts = { [weak self] in
+            self?.popover.performClose(nil)
+            self?.alerts.openSettings()
+        }
         model.onQuit = { NSApp.terminate(nil) }
+        alerts.onClick = { [weak self] in
+            guard let self, !popover.isShown else { return }
+            togglePopover()
+        }
+        alerts.start()
 
         // New icons go to the far left, which on a full menu bar means hidden. Ask for a spot 340 points from the
         // right edge the first time. After that macOS remembers wherever you ⌘-drag it. (The key is undocumented.)
@@ -48,6 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.behavior = .transient
         popover.delegate = self
 
+        updateIcon()
         takeReading()
         let timer = Timer(timeInterval: History.interval, repeats: true) { [weak self] _ in self?.takeReading() }
         timer.tolerance = 1
@@ -55,14 +72,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         self.timer = timer
     }
 
+    /// Works in the background, because finding the busiest apps takes a moment. One at a time, so that readings
+    /// stay in order.
     private func takeReading() {
-        if let chip = sensors.chip() {
-            let sample = Sample(time: .now, chip: chip, battery: sensors.battery(), pressure: sensors.pressure())
-            model.history.add(sample)
-            model.latest = sample
+        let showsApps = popover.isShown || model.busyApps.isEmpty
+        queue.async { [weak self, sensors] in
+            guard let chip = sensors.chip() else { return }
+            var sample = Sample(time: .now, chip: chip, battery: sensors.battery(), pressure: sensors.pressure(),
+                                isCharging: sensors.isCharging())
+            let isHot = Sample.isHot(chip: chip, sample.pressure)
+            let apps = isHot || showsApps ? BusyApp.top(3) : nil
+            if isHot { sample.busiest = apps?.first?.name }
+            DispatchQueue.main.async { self?.record(sample, apps) }
+        }
+    }
+
+    private func record(_ sample: Sample, _ apps: [BusyApp]?) {
+        model.history.add(sample)
+        model.latest = sample
+        if let apps {
+            model.busyApps = apps
+            model.running = apps.reduce(into: [:]) { $0[$1.name] = $1.running() }
         }
         updateIcon()
-        if popover.isShown { findBusyApps() }
+        if model.history.justOverheated { alerts.send(busiest: sample.busiest) }
     }
 
     private func updateIcon() {
@@ -70,15 +103,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let overheating = model.latest?.pressure.isOverheating ?? false
         button.image = NSImage(systemSymbolName: overheating ? "exclamationmark.triangle.fill" : "thermometer.medium",
                                accessibilityDescription: overheating ? "Overheating" : "Temperature")
-        button.title = model.latest.map { model.degrees($0.chip) } ?? "–"
+        button.title = model.history.steadyChip.map(model.degrees) ?? "–"
         button.toolTip = overheating ? "Mac Temp: macOS is slowing your Mac to cool it" : "Mac Temp"
-    }
-
-    private func findBusyApps() {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let apps = BusyApp.top(3)
-            DispatchQueue.main.async { self?.model.busyApps = apps }
-        }
     }
 
     // MARK: Popover
@@ -89,8 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard Date.now.timeIntervalSince(closed) > 0.3 else { return }
         guard let button = statusItem.button else { return }
         model.opensAtLogin = SMAppService.mainApp.status == .enabled
-        takeReading()
-        findBusyApps()
+        alerts.checkIfBlocked { [weak self] in self?.model.alertsBlocked = $0 }
         // The panel only exists while it's open, so a closed one costs nothing.
         let controller = NSHostingController(rootView: Panel(model: model))
         controller.sizingOptions = .preferredContentSize
@@ -99,6 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
         closeWhenLeaving()
+        takeReading()
     }
 
     /// macOS closes a transient popover by itself, but only while its app is active, which it doesn't promise a

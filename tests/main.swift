@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 var failures = 0
 func check(_ passed: Bool, _ what: String) {
@@ -28,7 +28,7 @@ do {
     let first = history(samples)
     check(first.samples == samples, "keeps readings in order")
     check(History(file: first.file, now: start + 30).samples == samples, "reads its own file back, even without a battery")
-    check(text(first.file).hasPrefix("time,chip_celsius,battery_celsius,heat_pressure\n2027-01-15T08:00:00Z,50.5,30.0,0\n"),
+    check(text(first.file).hasPrefix("time,chip_celsius,battery_celsius,heat_pressure,charging,busiest_app\n2027-01-15T08:00:00Z,50.5,30.0,0,0,\n"),
           "the file is a plain CSV")
 
     try! (text(first.file) + "2027-01-15T08:00:30Z,5").write(to: first.file, atomically: true, encoding: .utf8)
@@ -40,6 +40,55 @@ do {
     try! FileManager.default.removeItem(at: first.file)
     second.add(sample(70))
     check(History(file: first.file, now: start + 70).samples.count == 5, "writes everything again if the file was deleted")
+}
+
+// Charging and the busiest app
+do {
+    var samples = [sample(0), sample(10, 95), sample(20, 95), sample(30, 95)]
+    samples[0].isCharging = true
+    for (index, name) in ["Xcode", "Tom, Dick & \"Harry\"", "\"Quoted\""].enumerated() { samples[index + 1].busiest = name }
+    let saved = history(samples)
+    check(History(file: saved.file, now: start + 30).samples == samples, "reads back charging and any app name")
+
+    let old = newFile()
+    try! FileManager.default.createDirectory(at: old.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try! "time,chip_celsius,battery_celsius,heat_pressure\n2027-01-15T08:00:00Z,50.0,30.0,1\n2027-01-15T08:00:10Z,51.0,,0\n"
+        .write(to: old, atomically: true, encoding: .utf8)
+    check(History(file: old, now: start + 10).samples == [sample(0, 50, .warm), sample(10, 51, battery: nil)],
+          "keeps history from the first version")
+
+    samples[2].busiest = "Chrome"; samples[3].busiest = "Chrome"
+    samples.append(sample(40)); samples.append(sample(7200))
+    let points = history(samples).points(in: .day, until: start + 7200)
+    check(points.map(\.busiest) == ["Chrome", nil], "a point names the app that was busiest for longest")
+    check(points.map(\.isCharging) == [true, false], "and remembers charging")
+    check(Sample.isHot(chip: 95, .normal) && Sample.isHot(chip: 50, .warm) && !Sample.isHot(chip: 80, .normal),
+          "a high temperature or macOS saying so makes it hot")
+}
+
+// The number in the menu bar
+do {
+    check(history([]).steadyChip == nil, "no number without readings")
+    check(history([sample(0, 200), sample(10, 50), sample(20, 60), sample(30, 70), sample(40, 80)]).steadyChip == 65,
+          "averages the last half minute")
+    check(history([sample(0, 90), sample(3600, 50)]).steadyChip == 50, "without anything from before the Mac slept")
+}
+
+// Alerts
+do {
+    let hot = history([])
+    func alerts(_ seconds: TimeInterval, _ pressure: Pressure) -> Bool {
+        hot.add(sample(seconds, 100, pressure))
+        return hot.justOverheated
+    }
+    check(!alerts(0, .normal) && !alerts(10, .warm), "no alert for just being warm")
+    check(alerts(20, .slowed), "an alert when overheating starts")
+    check(!alerts(30, .slowed) && !alerts(40, .critical), "only one while it lasts")
+    check(!alerts(50, .warm) && !alerts(300, .slowed), "a short break doesn't start another")
+    check(!alerts(310, .normal) && alerts(1000, .slowed), "a new episode does")
+    let reopened = History(file: hot.file, now: start + 1000)
+    reopened.add(sample(1010, 100, .slowed))
+    check(!reopened.justOverheated, "restarting the app doesn't repeat the alert")
 }
 
 // Forgetting
@@ -72,23 +121,31 @@ do {
 // Overheating
 do {
     let hot = history([sample(0, 99, .slowed), sample(10, 99, .critical), sample(20, 90, .warm), sample(30)])
-    check(hot.overheated(in: .hour, until: start + 30) == 20, "adds up time spent overheating")
+    check(hot.time(in: .hour, until: start + 30, where: \.pressure.isOverheating) == 20, "adds up time spent overheating")
     let slept = history([sample(0, 99, .slowed), sample(3000)])
-    check(slept.overheated(in: .hour, until: start + 3000) == 20, "but doesn't count sleep")
+    check(slept.time(in: .hour, until: start + 3000, where: \.pressure.isOverheating) == 20, "but doesn't count sleep")
 }
 
 // Busiest apps
 do {
     let output = """
-     30.0 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
-     25.5 /Applications/Google Chrome.app/Contents/Frameworks/Helper.app/Contents/MacOS/Google Chrome Helper
-     40.0 /usr/libexec/diagnosticd
-      0.2 /sbin/launchd
-      5.0 (exiting)
+      7  30.0 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+     18  25.5 /Applications/Google Chrome.app/Contents/Frameworks/Helper.app/Contents/MacOS/Google Chrome Helper
+    199  40.0 /usr/libexec/diagnosticd
+      1   0.2 /sbin/launchd
+    200   5.0 (exiting)
+    201  20.0 /Applications/Xcode.app/Contents/Developer/usr/bin/clang
+    202  10.0 /Applications/Xcode.app/Contents/Applications/DeviceHub.app/Contents/MacOS/DeviceHub
     """
-    check(BusyApp.top(2, from: output) == [BusyApp(name: "Google Chrome", percent: 55.5), BusyApp(name: "diagnosticd", percent: 40)],
-          "counts helpers as part of their app")
-    check(BusyApp.top(9, from: output).count == 3, "leaves out idle processes")
+    let top = BusyApp.top(9, from: output)
+    check(top.first == BusyApp(name: "Google Chrome", percent: 55.5, processes: [7, 18]), "counts helpers as part of their app")
+    check(top.map(\.name) == ["Google Chrome", "diagnosticd", "Xcode", "DeviceHub", "(exiting)"],
+          "but not separate apps that come with Xcode, and leaves out idle ones")
+    check(BusyApp.top(2, from: output).count == 2, "stops at the number asked for")
+    check(BusyApp(name: "launchd", percent: 9, processes: [1]).running() == nil, "background tasks can't be quit")
+    let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
+    check(BusyApp(name: "Finder", percent: 9, processes: finder.map { [$0.processIdentifier] } ?? []).running() == nil,
+          "nor can Finder")
     check(BusyApp.top(3).count <= 3, "asks ps without crashing")
 }
 
@@ -97,7 +154,7 @@ do {
     let week = newFile()
     let full = History(file: week)
     full.add(sample(0))
-    let lines = (1..<60480).map { "\((start + Double($0) * 10).formatted(.iso8601)),55.5,30.1,0\n" }.joined()
+    let lines = (1..<60480).map { "\((start + Double($0) * 10).formatted(.iso8601)),55.5,30.1,0,0,\n" }.joined()
     try! (text(week) + lines).write(to: week, atomically: true, encoding: .utf8)
     let began = Date.now
     let loaded = History(file: week, now: start + 604_790)

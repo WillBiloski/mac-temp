@@ -15,6 +15,11 @@ struct Sample: Equatable {
     var chip: Double
     var battery: Double?
     var pressure: Pressure
+    var isCharging = false
+    /// The app using the most CPU. Only looked up while the Mac is hot, to be able to say later what caused it.
+    var busiest: String?
+
+    static func isHot(chip: Double, _ pressure: Pressure) -> Bool { pressure >= .warm || chip >= 90 }
 }
 
 /// The stretches of time the chart can show.
@@ -44,14 +49,20 @@ struct Point: Equatable {
     var slot: Date
     var hottest: Sample
     var pressure: Pressure
+    var isCharging: Bool
+    /// How many of its readings each app was the busiest in.
+    var apps: [String: Int] = [:]
     /// Goes up by one after every gap, such as while the Mac slept. The line is broken there.
     var run: Int
+
+    /// The app that was the busiest for most of the slot, if the Mac was hot.
+    var busiest: String? { apps.max { ($0.value, $1.key) < ($1.value, $0.key) }?.key }
 }
 
 /// The last week of readings, in memory and in a CSV file.
 final class History {
     static let interval: TimeInterval = 10
-    private static let header = "time,chip_celsius,battery_celsius,heat_pressure\n"
+    private static let header = "time,chip_celsius,battery_celsius,heat_pressure,charging,busiest_app\n"
 
     let file: URL
     private(set) var samples: [Sample] = []
@@ -76,6 +87,23 @@ final class History {
         if rewound || stale || !append(Self.line(sample)) { save() }
     }
 
+    // MARK: Now
+
+    /// The chip's average over the last half minute. A single reading can be 50°F off from the one before.
+    var steadyChip: Double? {
+        guard let last = samples.last else { return nil }
+        // A little over 30 seconds, so that it's always the same number of readings.
+        let recent = samples.reversed().prefix { $0.time > last.time - 35 }
+        return recent.map(\.chip).reduce(0, +) / Double(recent.count)
+    }
+
+    /// Whether the Mac started overheating with the last reading. Going in and out of it within 10 minutes counts
+    /// as the same episode.
+    var justOverheated: Bool {
+        guard let last = samples.last, last.pressure.isOverheating else { return false }
+        return !samples.dropLast().reversed().prefix { $0.time > last.time - 600 }.contains { $0.pressure.isOverheating }
+    }
+
     // MARK: For the chart
 
     func samples(in span: Span, until now: Date) -> ArraySlice<Sample> {
@@ -91,23 +119,25 @@ final class History {
             if let last = points.last, last.slot == slot {
                 if sample.chip > last.hottest.chip { points[points.count - 1].hottest = sample }
                 points[points.count - 1].pressure = max(last.pressure, sample.pressure)
+                points[points.count - 1].isCharging = last.isCharging || sample.isCharging
             } else {
                 let gap = previous.map { sample.time.timeIntervalSince($0) > max(60, span.slot) } ?? false
-                points.append(Point(slot: slot, hottest: sample, pressure: sample.pressure,
+                points.append(Point(slot: slot, hottest: sample, pressure: sample.pressure, isCharging: sample.isCharging,
                                     run: (points.last?.run ?? 0) + (gap ? 1 : 0)))
             }
+            if let app = sample.busiest { points[points.count - 1].apps[app, default: 0] += 1 }
             previous = sample.time
         }
         return points
     }
 
-    /// How long macOS was slowing the Mac down to cool it.
-    func overheated(in span: Span, until now: Date) -> TimeInterval {
+    /// How long something was the case, such as overheating.
+    func time(in span: Span, until now: Date, where matches: (Sample) -> Bool) -> TimeInterval {
         let samples = samples(in: span, until: now)
         let ends = samples.dropFirst().map(\.time) + [now]
         return zip(samples, ends).reduce(0) { total, pair in
             // A reading stands for the time until the next one, unless the Mac slept in between.
-            pair.0.pressure.isOverheating
+            matches(pair.0)
                 ? total + min(pair.1.timeIntervalSince(pair.0.time), Self.interval * 2) : total
         }
     }
@@ -137,14 +167,30 @@ final class History {
 
     private static func line(_ sample: Sample) -> String {
         let battery = sample.battery.map { String(format: "%.1f", $0) } ?? ""
-        return "\(sample.time.formatted(.iso8601)),\(String(format: "%.1f", sample.chip)),\(battery),\(sample.pressure.rawValue)\n"
+        return "\(sample.time.formatted(.iso8601)),\(String(format: "%.1f", sample.chip)),\(battery),"
+            + "\(sample.pressure.rawValue),\(sample.isCharging ? 1 : 0),\(quoted(sample.busiest ?? ""))\n"
+    }
+
+    /// An app can have a comma or a quote in its name.
+    private static func quoted(_ name: String) -> String {
+        let name = name.split(whereSeparator: \.isNewline).joined(separator: " ")
+        guard name.contains(where: { ",\"".contains($0) }) else { return name }
+        return "\"" + name.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+    }
+
+    private static func unquoted(_ field: Substring) -> String {
+        guard field.count >= 2, field.hasPrefix("\""), field.hasSuffix("\"") else { return String(field) }
+        return field.dropFirst().dropLast().replacingOccurrences(of: "\"\"", with: "\"")
     }
 
     /// Nil for the header, and for a line cut short by a crash.
     private static func parse(_ line: Substring) -> Sample? {
-        let fields = line.split(separator: ",", omittingEmptySubsequences: false)
-        guard fields.count == 4, let time = try? Date(String(fields[0]), strategy: .iso8601), let chip = Double(fields[1]),
+        // The app's name comes last, so any commas in it stay together. The first version only had four columns.
+        let fields = line.split(separator: ",", maxSplits: 5, omittingEmptySubsequences: false)
+        guard fields.count >= 4, let time = try? Date(String(fields[0]), strategy: .iso8601), let chip = Double(fields[1]),
               let pressure = Int(fields[3]).flatMap(Pressure.init) else { return nil }
-        return Sample(time: time, chip: chip, battery: Double(fields[2]), pressure: pressure)
+        let app = fields.count > 5 ? unquoted(fields[5]) : ""
+        return Sample(time: time, chip: chip, battery: Double(fields[2]), pressure: pressure,
+                      isCharging: fields.count > 4 && fields[4] == "1", busiest: app.isEmpty ? nil : app)
     }
 }

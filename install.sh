@@ -20,7 +20,8 @@ say "Compiling…"
 BUILD="$(mktemp -d)"
 trap 'rm -rf "$BUILD"' EXIT
 swiftc -O -swift-version 5 -target "$(uname -m)-apple-macosx14.0" -o "$BUILD/MacTemp" \
-  "$HERE/Sensors.swift" "$HERE/History.swift" "$HERE/BusyApps.swift" "$HERE/Panel.swift" "$HERE/main.swift"
+  "$HERE/Sensors.swift" "$HERE/History.swift" "$HERE/BusyApps.swift" "$HERE/Alerts.swift" \
+  "$HERE/Panel.swift" "$HERE/main.swift"
 
 say "Installing $APP"
 pkill -x MacTemp >/dev/null 2>&1 || true
