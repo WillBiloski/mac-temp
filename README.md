@@ -53,3 +53,7 @@ Click the temperature to open the panel. Point at the chart to read off any mome
 | `main.swift` | The menu bar icon |
 | `test.sh`, `tests/` | Tests for `History.swift` and `BusyApps.swift` |
 | `install.sh`, `uninstall.sh` | Set up, remove |
+
+## License
+
+[MIT](LICENSE). Free to use, change and share.
